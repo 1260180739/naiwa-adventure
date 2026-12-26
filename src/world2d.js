@@ -406,7 +406,7 @@ export class BackdropRenderer {
       }
     }
 
-    // Iconic Ski Safari distant ski-lift towers & sagging cable!
+    // Distant alpine ski-lift towers & sagging cable
     const pylonSpan = 420;
     const firstP = Math.floor(scroll / pylonSpan) - 1;
     const countP = Math.ceil(viewW / pylonSpan) + 3;
