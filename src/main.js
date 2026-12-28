@@ -110,7 +110,6 @@ const G = {
   comboTimer: 0,
   maxCombo: 1,
   stats: null,
-  missionRefreshTimer: null,
 
   // Input
   holding: false,
@@ -222,16 +221,15 @@ function resetWorld(forPlay = false) {
     ridePenguin: 0, rideFeidudu: 0, rideMoto: 0, rideHeli: 0, mounts: 0,
     coins: 0, distance: 0, smashes: 0, blueFlames: 0, boosts: 0, tunnels: 0
   };
-  if (G.missionRefreshTimer) {
-    clearTimeout(G.missionRefreshTimer);
-    G.missionRefreshTimer = null;
-  }
-  if (save.activeMissions.every(m => m.done)) {
-    save.activeMissions = pickFreshMissions(save.activeMissions.map(m => m.id), 3);
+  if (forPlay && save.activeMissions.some(m => m.done)) {
+    const keep = save.activeMissions.filter(m => !m.done);
+    const excludeIds = save.activeMissions.map(m => m.id);
+    const excludeStats = keep.map(m => m.stat);
+    const replacements = pickFreshMissions(excludeIds, 3 - keep.length, excludeStats);
+    save.activeMissions = [...keep, ...replacements];
     persistSave(save);
   }
   save.activeMissions.forEach(m => {
-    m.base = 0;
     if (!m.done) m.progress = 0;
   });
 
@@ -405,24 +403,25 @@ function burstDebris(x, y, count = 12, color = '#94a3b8') {
 }
 
 function addFloatText(x, y, text, color = '#fde047', size = 24, prominent = false) {
+  while (G.floatTexts.length >= 4) G.floatTexts.shift();
   let adjustedY = y;
   for (let pass = 0; pass < 4; pass++) {
     const clash = G.floatTexts.some(ft => ft.life > 0.35 && Math.abs(ft.y - adjustedY) < 40);
     if (!clash) break;
     adjustedY -= 42;
   }
-  const dur = prominent ? 1.38 : 1.05;
+  const dur = prominent ? 1.32 : 1.02;
   G.floatTexts.push({ x, y: adjustedY, text, color, size, prominent, vy: prominent ? -90 : -76, life: dur, maxLife: dur });
 }
 
 const toastBox = document.getElementById('toastBox');
 function showToast(text, isRank = false) {
-  while (toastBox.children.length >= 3) toastBox.firstElementChild.remove();
+  toastBox.innerHTML = '';
   const div = document.createElement('div');
   div.className = isRank ? 'toast rank-toast' : 'toast';
   div.textContent = text;
   toastBox.appendChild(div);
-  setTimeout(() => div.remove(), isRank ? 3500 : 2700);
+  setTimeout(() => div.remove(), isRank ? 2300 : 1850);
 }
 
 // ============================================================================
@@ -1770,42 +1769,26 @@ function bumpStat(statKey, val = 1, isAbs = false) {
   else G.stats[statKey] += val;
 
   let changed = false;
-  let completedNow = false;
   for (const m of save.activeMissions) {
     if (m.done || m.stat !== statKey) continue;
-    const curVal = Math.max(0, G.stats[statKey] - (m.base || 0));
-    const np = Math.min(m.target, curVal);
+    const np = Math.min(m.target, G.stats[statKey]);
     if (np !== m.progress) { m.progress = np; changed = true; }
     if (m.progress >= m.target) {
       m.done = true;
       changed = true;
-      completedNow = true;
       const oldRank = getRankInfo(save.stars).current.level;
       G.bonusScore += m.reward * getRankInfo(save.stars).current.mult;
       save.coins += 40;
       save.stars += 1;
       const newRank = getRankInfo(save.stars).current;
       audio.playMissionDone();
-      showToast(`★ 任务完成：${m.text} (+1★ & +40金币)`);
-      if (G.p) addFloatText(G.p.x, G.p.y - 126, `★ 任务完成：${m.text}！`, '#86efac', 29, true);
+      if (G.p) addFloatText(G.p.x, G.p.y - 110, `★ 完成：${m.text} +40🪙`, '#86efac', 21, false);
       if (newRank.level > oldRank) {
         audio.playRankUp();
-        showToast(`🎖️ 军衔晋升 Lv.${newRank.level} ${newRank.title}！永久得分 ×${newRank.mult}！`, true);
+        showToast(`🎖️ 晋升 Lv.${newRank.level} ${newRank.title} (×${newRank.mult})`, true);
       }
       persistSave(save);
     }
-  }
-  if (completedNow && !G.missionRefreshTimer && save.activeMissions.every(m => m.done)) {
-    const used = save.activeMissions.map(m => m.id);
-    G.missionRefreshTimer = setTimeout(() => {
-      G.missionRefreshTimer = null;
-      if (G.mode !== 'playing' && G.mode !== 'paused') return;
-      const fresh = pickFreshMissions(used, 3);
-      fresh.forEach(m => { m.base = G.stats ? (G.stats[m.stat] || 0) : 0; });
-      save.activeMissions = fresh;
-      persistSave(save);
-      renderMissionHUD();
-    }, 1800);
   }
   if (changed) renderMissionHUD();
 }
@@ -2063,7 +2046,6 @@ function startRun() {
 }
 
 function returnToTitle() {
-  if (G.missionRefreshTimer) { clearTimeout(G.missionRefreshTimer); G.missionRefreshTimer = null; }
   G.mode = 'title';
   audio.updateContinuous({});
   hudEl.classList.remove('visible');
@@ -2090,7 +2072,6 @@ function togglePause(force) {
 
 function triggerGameOver() {
   if (G.mode === 'gameover') return;
-  if (G.missionRefreshTimer) { clearTimeout(G.missionRefreshTimer); G.missionRefreshTimer = null; }
   G.mode = 'gameover';
   G.overLockedUntil = performance.now() + 500;
   G.holding = false;

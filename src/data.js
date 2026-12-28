@@ -172,14 +172,27 @@ export function defaultSave() {
   };
 }
 
-export function pickFreshMissions(excludeIds = [], count = 3) {
+export function pickFreshMissions(excludeIds = [], count = 3, excludeStats = []) {
   const pool = MISSION_POOL.filter(m => !excludeIds.includes(m.id));
-  const src = pool.length >= count ? pool : MISSION_POOL.slice();
+  const src = (pool.length >= count ? pool : MISSION_POOL).slice();
   for (let i = src.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [src[i], src[j]] = [src[j], src[i]];
   }
-  return src.slice(0, count).map(m => ({ ...m, progress: 0, done: false }));
+  const picked = [];
+  const usedStats = new Set(excludeStats);
+  for (const m of src) {
+    if (picked.length >= count) break;
+    if (usedStats.has(m.stat)) continue;
+    usedStats.add(m.stat);
+    picked.push({ ...m, progress: 0, done: false });
+  }
+  for (const m of src) {
+    if (picked.length >= count) break;
+    if (picked.some(p => p.id === m.id)) continue;
+    picked.push({ ...m, progress: 0, done: false });
+  }
+  return picked;
 }
 
 export function loadSave() {
