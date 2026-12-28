@@ -37,37 +37,32 @@ const BGM_MELODY = [
   72, 0, 76, 79, 72, 0, 0, 0    // Bar 7 (C)
 ];
 
-const IS_LOCAL_HOST = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname)
-  || window.location.protocol === 'file:';
-
 export class AudioEngine {
   constructor() {
     this.muted = false;
     this.paused = false;
     this.ctx = null;
 
-    // Local bgm.mp3 (only loaded on local hosts; GitHub Pages uses Web Audio BGM with zero 404s)
-    this.bgm = null;
-    this.bgmAvailable = IS_LOCAL_HOST ? null : false;
+    // Primary background music (bgm.mp3); Web Audio synth only serves as error fallback
+    this.bgm = new Audio('bgm.mp3');
+    this.bgm.preload = 'auto';
+    this.bgm.loop = true;
+    this.bgm.volume = 0.42;
+    this.bgmAvailable = true;
     this.bgmWantPlay = false;
 
-    // Web Audio lookahead BGM scheduler state
+    // Web Audio lookahead BGM fallback state
     this.bgmBus = null;
     this.bgmGain = null;
     this.synthTimer = null;
     this.synthStep = 0;
     this.nextNoteTime = 0;
 
-    if (IS_LOCAL_HOST) {
-      this.bgm = new Audio('bgm.mp3');
-      this.bgm.loop = true;
-      this.bgm.volume = 0.40;
-      this.bgm.addEventListener('error', () => {
-        this.bgmAvailable = false;
-        this.bgm = null;
-        if (this.bgmWantPlay && !this.muted && !this.paused) this._ensureBgmPlaying();
-      });
-    }
+    this.bgm.addEventListener('error', () => {
+      this.bgmAvailable = false;
+      this.bgm = null;
+      if (this.bgmWantPlay && !this.muted && !this.paused) this._ensureBgmPlaying();
+    });
 
     // Preload all 7 real character audio clips
     this.voices = {};
@@ -111,23 +106,30 @@ export class AudioEngine {
     this.bgmWantPlay = true;
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().then(() => {
-        if (this.bgmWantPlay && !this.muted && !this.paused && !document.hidden) {
+        if (!this.bgmAvailable && this.bgmWantPlay && !this.muted && !this.paused && !document.hidden) {
           this._ensureBgmPlaying();
         }
       }).catch(() => {});
-    } else if (!this.muted && !this.paused && !document.hidden) {
+    }
+    // Call synchronously inside user gesture so iOS Safari / WeChat unlock <audio> reliably
+    if (!this.muted && !this.paused && !document.hidden) {
       this._ensureBgmPlaying();
     }
   }
 
   _ensureBgmPlaying() {
     if (this.muted || this.paused || document.hidden) return;
-    if (this.bgmAvailable !== false && this.bgm) {
+    if (this.bgmAvailable && this.bgm) {
       this._stopSynthBgm();
-      this.bgm.play().then(() => { this.bgmAvailable = true; }).catch(() => {
-        this.bgmAvailable = false;
-        this._startSynthBgm();
-      });
+      if (this.bgm.paused) {
+        this.bgm.play().catch((err) => {
+          // Only fall back to synth on actual media load failure, never on autoplay-policy rejection
+          if (err && (err.name === 'NotSupportedError' || !this.bgm || this.bgm.error)) {
+            this.bgmAvailable = false;
+            this._startSynthBgm();
+          }
+        });
+      }
       return;
     }
     this._startSynthBgm();

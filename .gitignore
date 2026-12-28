@@ -1,6 +1,3 @@
-# 二创背景音乐仅限本地游玩，不提交公开仓库（线上自动切换内置免版权合成 BGM）
-bgm.mp3
-
 .DS_Store
 Thumbs.db
 *.log
