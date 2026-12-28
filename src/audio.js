@@ -1,5 +1,5 @@
 // ============================================================================
-// 《奶蛙大冒险》— Audio Engine (Local bgm.mp3 + Royalty-Free Synth BGM Fallback + 7 Voices)
+// 《奶蛙大冒险》— Audio Engine (Local bgm.mp3 + Web Audio Lookahead BGM + 7 Voices)
 // ============================================================================
 
 const VOICE_FILES = {
@@ -12,23 +12,62 @@ const VOICE_FILES = {
   heliLaxing:     'audio/naiwa-laxing.mp3'
 };
 
+const midiToHz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+
+// 8-bar cheerful C-major Alpine Ski Adventure loop (64 eighth-note steps @ 132 BPM)
+const BGM_STEP_SEC = 60 / 132 / 2; // ~0.2273s per 8th note
+const BGM_CHORDS = [
+  { root: 48, fifth: 43, triad: [60, 64, 67] }, // Bar 0: C
+  { root: 43, fifth: 50, triad: [59, 62, 67] }, // Bar 1: G
+  { root: 45, fifth: 52, triad: [60, 64, 69] }, // Bar 2: Am
+  { root: 41, fifth: 48, triad: [60, 65, 69] }, // Bar 3: F
+  { root: 48, fifth: 43, triad: [60, 64, 67] }, // Bar 4: C
+  { root: 41, fifth: 48, triad: [60, 65, 69] }, // Bar 5: F
+  { root: 43, fifth: 50, triad: [59, 62, 67] }, // Bar 6: G
+  { root: 48, fifth: 43, triad: [60, 64, 67] }  // Bar 7: C
+];
+const BGM_MELODY = [
+  76, 0, 79, 76, 72, 0, 74, 76, // Bar 0 (C)
+  74, 0, 79, 74, 71, 0, 74, 0,  // Bar 1 (G)
+  72, 0, 76, 72, 69, 0, 72, 76, // Bar 2 (Am)
+  77, 0, 81, 77, 76, 74, 72, 0, // Bar 3 (F)
+  79, 0, 84, 79, 76, 0, 79, 0,  // Bar 4 (C)
+  81, 0, 81, 79, 77, 0, 76, 74, // Bar 5 (F)
+  74, 76, 79, 0, 74, 0, 71, 74, // Bar 6 (G)
+  72, 0, 76, 79, 72, 0, 0, 0    // Bar 7 (C)
+];
+
+const IS_LOCAL_HOST = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname)
+  || window.location.protocol === 'file:';
+
 export class AudioEngine {
   constructor() {
     this.muted = false;
+    this.paused = false;
     this.ctx = null;
-    this.bgm = new Audio('bgm.mp3');
-    this.bgm.loop = true;
-    this.bgm.volume = 0.40;
-    this.bgmStarted = false;
-    this.bgmAvailable = null; // null = unchecked, true = local bgm.mp3, false = procedural fallback
+
+    // Local bgm.mp3 (only loaded on local hosts; GitHub Pages uses Web Audio BGM with zero 404s)
+    this.bgm = null;
+    this.bgmAvailable = IS_LOCAL_HOST ? null : false;
+    this.bgmWantPlay = false;
+
+    // Web Audio lookahead BGM scheduler state
+    this.bgmBus = null;
+    this.bgmGain = null;
     this.synthTimer = null;
     this.synthStep = 0;
-    this.paused = false;
+    this.nextNoteTime = 0;
 
-    this.bgm.addEventListener('error', () => {
-      this.bgmAvailable = false;
-      if (this.bgmStarted && !this.muted && !this.paused) this._startSynthBgm();
-    });
+    if (IS_LOCAL_HOST) {
+      this.bgm = new Audio('bgm.mp3');
+      this.bgm.loop = true;
+      this.bgm.volume = 0.40;
+      this.bgm.addEventListener('error', () => {
+        this.bgmAvailable = false;
+        this.bgm = null;
+        if (this.bgmWantPlay && !this.muted && !this.paused) this._ensureBgmPlaying();
+      });
+    }
 
     // Preload all 7 real character audio clips
     this.voices = {};
@@ -50,6 +89,15 @@ export class AudioEngine {
 
     this.coinStep = 0;
     this.lastCoinMs = 0;
+
+    // Cleanly pause/resume BGM when switching apps or locking mobile screen (prevents note pile-ups)
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this._suspendBgmOutput();
+      } else if (this.bgmWantPlay && !this.muted && !this.paused) {
+        this._ensureBgmPlaying();
+      }
+    });
   }
 
   unlock() {
@@ -60,44 +108,163 @@ export class AudioEngine {
         this._buildContinuousNodes();
       }
     }
+    this.bgmWantPlay = true;
     if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    if (!this.bgmStarted && !this.muted) {
-      this.bgmStarted = true;
-      if (this.bgmAvailable === false) {
-        this._startSynthBgm();
-      } else {
-        this.bgm.play().then(() => { this.bgmAvailable = true; }).catch(() => {
-          this.bgmAvailable = false;
-          this._startSynthBgm();
-        });
-      }
+      this.ctx.resume().then(() => {
+        if (this.bgmWantPlay && !this.muted && !this.paused && !document.hidden) {
+          this._ensureBgmPlaying();
+        }
+      }).catch(() => {});
+    } else if (!this.muted && !this.paused && !document.hidden) {
+      this._ensureBgmPlaying();
     }
   }
 
-  // Upbeat royalty-free alpine chiptune BGM fallback when local bgm.mp3 is omitted (e.g. GitHub Pages)
+  _ensureBgmPlaying() {
+    if (this.muted || this.paused || document.hidden) return;
+    if (this.bgmAvailable !== false && this.bgm) {
+      this._stopSynthBgm();
+      this.bgm.play().then(() => { this.bgmAvailable = true; }).catch(() => {
+        this.bgmAvailable = false;
+        this._startSynthBgm();
+      });
+      return;
+    }
+    this._startSynthBgm();
+  }
+
+  _suspendBgmOutput() {
+    if (this.bgm) {
+      try { this.bgm.pause(); } catch {}
+    }
+    this._stopSynthBgm();
+    this.updateContinuous({});
+  }
+
+  // Sample-accurate Web Audio lookahead BGM scheduler (zero jitter, zero burst pile-ups)
   _startSynthBgm() {
-    if (this.synthTimer || this.muted || this.paused || !this.ctx) return;
-    const melody = [
-      523.25, 659.25, 783.99, 659.25, 880.00, 783.99, 659.25, 587.33,
-      523.25, 587.33, 659.25, 783.99, 1046.5, 880.00, 783.99, 659.25
-    ];
-    const bass = [130.81, 130.81, 174.61, 174.61, 196.00, 196.00, 130.81, 196.00];
-    this.synthTimer = setInterval(() => {
-      if (this.muted || this.paused || !this.ctx) return;
-      const i = this.synthStep++;
-      const note = melody[i % melody.length];
-      this._tone(note, note, 0.16, 'triangle', 0.055);
-      if (i % 2 === 0) {
-        const b = bass[Math.floor(i / 2) % bass.length];
-        this._tone(b, b, 0.24, 'sine', 0.065);
-      }
-    }, 210);
+    if (this.muted || this.paused || document.hidden || !this.ctx || !this.bgmGain) return;
+    if (this.ctx.state !== 'running') {
+      this.ctx.resume().then(() => {
+        if (this.bgmWantPlay && !this.muted && !this.paused && !document.hidden && this.bgmAvailable === false) {
+          this._startSynthBgm();
+        }
+      }).catch(() => {});
+      return;
+    }
+    if (this.synthTimer) return;
+
+    const now = this.ctx.currentTime;
+    this.bgmGain.gain.cancelScheduledValues(now);
+    this.bgmGain.gain.setTargetAtTime(0.36, now, 0.04);
+    this.nextNoteTime = now + 0.05;
+
+    this.synthTimer = setInterval(() => this._tickSynthBgm(), 25);
   }
 
   _stopSynthBgm() {
-    if (this.synthTimer) { clearInterval(this.synthTimer); this.synthTimer = null; }
+    if (this.synthTimer) {
+      clearInterval(this.synthTimer);
+      this.synthTimer = null;
+    }
+    if (this.ctx && this.bgmGain) {
+      const now = this.ctx.currentTime;
+      this.bgmGain.gain.cancelScheduledValues(now);
+      this.bgmGain.gain.setTargetAtTime(0.0001, now, 0.02);
+    }
+  }
+
+  _tickSynthBgm() {
+    if (this.muted || this.paused || document.hidden || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    // Never catch up missed beats after background/lag — completely prevents chaotic note bursts
+    if (this.nextNoteTime < now - 0.12) {
+      this.nextNoteTime = now + 0.04;
+    }
+    while (this.nextNoteTime < now + 0.12) {
+      this._scheduleBgmStep(this.synthStep, this.nextNoteTime);
+      this.nextNoteTime += BGM_STEP_SEC;
+      this.synthStep = (this.synthStep + 1) % BGM_MELODY.length;
+    }
+  }
+
+  _bgmNote(freq, startTime, dur, type, vol) {
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, startTime);
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(vol, startTime + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+    osc.connect(g);
+    g.connect(this.bgmBus);
+    osc.start(startTime);
+    osc.stop(startTime + dur + 0.02);
+  }
+
+  _bgmKick(startTime) {
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(118, startTime);
+    osc.frequency.exponentialRampToValueAtTime(46, startTime + 0.085);
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(0.24, startTime + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.095);
+    osc.connect(g);
+    g.connect(this.bgmBus);
+    osc.start(startTime);
+    osc.stop(startTime + 0.11);
+  }
+
+  _bgmShaker(startTime) {
+    if (!this.noiseBuf) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const flt = this.ctx.createBiquadFilter();
+    flt.type = 'highpass';
+    flt.frequency.setValueAtTime(5500, startTime);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.04, startTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.032);
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(this.bgmBus);
+    src.start(startTime);
+    src.stop(startTime + 0.04);
+  }
+
+  _scheduleBgmStep(step, t) {
+    const bar = Math.floor(step / 8);
+    const beat = step % 8;
+    const chord = BGM_CHORDS[bar];
+    const leadMidi = BGM_MELODY[step];
+
+    // 1. Crisp cheerful marimba/arcade lead melody
+    if (leadMidi > 0) {
+      const f = midiToHz(leadMidi);
+      const nextIsRest = BGM_MELODY[(step + 1) % BGM_MELODY.length] === 0;
+      const dur = nextIsRest ? BGM_STEP_SEC * 1.65 : BGM_STEP_SEC * 0.85;
+      this._bgmNote(f, t, dur, 'triangle', 0.22);
+      this._bgmNote(f * 2, t, Math.min(dur * 0.55, 0.11), 'sine', 0.055);
+    }
+
+    // 2. Bouncy alpine oom-pah bass & soft kick on beats 1 & 3
+    if (beat === 0 || beat === 4) {
+      const bMidi = beat === 0 ? chord.root : chord.fifth;
+      this._bgmNote(midiToHz(bMidi), t, BGM_STEP_SEC * 1.4, 'triangle', 0.24);
+      this._bgmKick(t);
+    }
+
+    // 3. Light rhythmic off-beat chord pluck & snow-shaker on beats 2 & 4
+    if (beat === 2 || beat === 6) {
+      for (const n of chord.triad) {
+        this._bgmNote(midiToHz(n), t, BGM_STEP_SEC * 0.58, 'triangle', 0.062);
+      }
+      this._bgmShaker(t);
+    }
   }
 
   _playVoice(key) {
@@ -144,6 +311,17 @@ export class AudioEngine {
     const ch = buf.getChannelData(0);
     for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
     this.noiseBuf = buf;
+
+    // Dedicated warm-filtered BGM bus
+    const bgmFlt = this.ctx.createBiquadFilter();
+    bgmFlt.type = 'lowpass';
+    bgmFlt.frequency.value = 2600;
+    const bgmGain = this.ctx.createGain();
+    bgmGain.gain.value = 0.0001;
+    bgmFlt.connect(bgmGain);
+    bgmGain.connect(this.ctx.destination);
+    this.bgmBus = bgmFlt;
+    this.bgmGain = bgmGain;
 
     const avSrc = this.ctx.createBufferSource();
     avSrc.buffer = buf;
@@ -196,7 +374,7 @@ export class AudioEngine {
   updateContinuous({ avalancheProx = 0, skiSpeed01 = 0, grounded = false, engineMode = 'none' }) {
     if (!this.ready || !this.ctx) return;
     const t = this.ctx.currentTime;
-    const off = this.muted;
+    const off = this.muted || this.paused || document.hidden;
 
     this.rumbleGain.gain.setTargetAtTime(off ? 0 : Math.min(1, avalancheProx) * 0.25, t, 0.1);
     const carveVol = (!off && grounded) ? Math.min(1, skiSpeed01) * 0.052 : 0;
@@ -217,17 +395,10 @@ export class AudioEngine {
   toggleMute() {
     this.muted = !this.muted;
     if (this.muted) {
-      this.bgm.pause();
-      this._stopSynthBgm();
+      this._suspendBgmOutput();
       Object.values(this.voices).forEach(a => { try { a.pause(); } catch {} });
-      this.updateContinuous({});
     } else {
       this.unlock();
-      if (this.bgmAvailable === false) this._startSynthBgm();
-      else this.bgm.play().then(() => { this.bgmStarted = true; this.bgmAvailable = true; }).catch(() => {
-        this.bgmAvailable = false;
-        this._startSynthBgm();
-      });
     }
     return this.muted;
   }
@@ -235,20 +406,14 @@ export class AudioEngine {
   setPaused(paused) {
     this.paused = paused;
     if (paused) {
-      this.bgm.pause();
-      this._stopSynthBgm();
-      this.updateContinuous({});
-    } else if (!this.muted) {
-      if (this.bgmAvailable === false) this._startSynthBgm();
-      else this.bgm.play().then(() => { this.bgmStarted = true; this.bgmAvailable = true; }).catch(() => {
-        this.bgmAvailable = false;
-        this._startSynthBgm();
-      });
+      this._suspendBgmOutput();
+    } else if (this.bgmWantPlay && !this.muted) {
+      this._ensureBgmPlaying();
     }
   }
 
   _tone(f0, f1, dur, type = 'triangle', vol = 0.15, delay = 0) {
-    if (this.muted || !this.ctx) return;
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
     const t0 = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -265,7 +430,7 @@ export class AudioEngine {
   }
 
   _noise(dur, freq = 900, vol = 0.14) {
-    if (this.muted || !this.ctx || !this.noiseBuf) return;
+    if (this.muted || !this.ctx || this.ctx.state !== 'running' || !this.noiseBuf) return;
     const t0 = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuf;

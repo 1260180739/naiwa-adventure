@@ -245,10 +245,10 @@ export class BackdropRenderer {
 
       // Fixed Milkfrog Sun anchored cleanly in the top-right sky (smaller size, never duplicates!)
       if (sunEntry && sunEntry.ok) {
-        const sunH = Math.round(Math.max(82, Math.min(132, viewH * 0.172)));
+        const sunH = Math.round(Math.max(58, Math.min(132, viewH * 0.172)));
         const sunW = sunH * ((sunEntry.w || 308) / (sunEntry.h || 320));
-        const sunX = viewW - Math.max(108, sunW * 0.92);
-        const sunY = Math.max(114, viewH * 0.19) + Math.sin(time * 1.4) * 3;
+        const sunX = viewW - Math.max(viewH <= 460 ? 74 : 108, sunW * 0.92);
+        const sunY = Math.max(viewH <= 460 ? 64 : 114, viewH * 0.19) + Math.sin(time * 1.4) * 3;
 
         ctx.save();
         ctx.translate(sunX, sunY);

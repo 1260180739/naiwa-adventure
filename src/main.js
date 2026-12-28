@@ -40,10 +40,14 @@ const PX_PER_M = 16;
 // ============================================================================
 // 1. CANVAS & ENGINE BOOTSTRAP
 // ============================================================================
+const stageEl = document.getElementById('stage');
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
 let viewW = window.innerWidth;
 let viewH = window.innerHeight;
+let viewScale = 1;
+let forceLandscape = false;
+let landscapeFlipCcw = false;
 let dpr = Math.min(window.devicePixelRatio || 1, 2);
 
 const terrain = new Terrain2D();
@@ -106,6 +110,7 @@ const G = {
   comboTimer: 0,
   maxCombo: 1,
   stats: null,
+  missionRefreshTimer: null,
 
   // Input
   holding: false,
@@ -217,11 +222,22 @@ function resetWorld(forPlay = false) {
     ridePenguin: 0, rideFeidudu: 0, rideMoto: 0, rideHeli: 0, mounts: 0,
     coins: 0, distance: 0, smashes: 0, blueFlames: 0, boosts: 0, tunnels: 0
   };
-  save.activeMissions.forEach(m => { if (!m.done) m.progress = 0; });
+  if (G.missionRefreshTimer) {
+    clearTimeout(G.missionRefreshTimer);
+    G.missionRefreshTimer = null;
+  }
+  if (save.activeMissions.every(m => m.done)) {
+    save.activeMissions = pickFreshMissions(save.activeMissions.map(m => m.id), 3);
+    persistSave(save);
+  }
+  save.activeMissions.forEach(m => {
+    m.base = 0;
+    if (!m.done) m.progress = 0;
+  });
 
   G.camX = sx + 120;
   G.camY = sy - 60;
-  G.camZoom = 1.04;
+  G.camZoom = 1.04 * viewScale;
   updateHud(true);
 }
 
@@ -401,6 +417,7 @@ function addFloatText(x, y, text, color = '#fde047', size = 24, prominent = fals
 
 const toastBox = document.getElementById('toastBox');
 function showToast(text, isRank = false) {
+  while (toastBox.children.length >= 3) toastBox.firstElementChild.remove();
   const div = document.createElement('div');
   div.className = isRank ? 'toast rank-toast' : 'toast';
   div.textContent = text;
@@ -541,7 +558,7 @@ function updateSimulation(dt) {
   if (G.mode === 'title') {
     G.camX = lerp(G.camX, G.startX + 110, dt * 3);
     G.camY = lerp(G.camY, terrain.getHeight(G.startX) - 72, dt * 3);
-    G.camZoom = lerp(G.camZoom, 1.05, dt * 3);
+    G.camZoom = lerp(G.camZoom, 1.05 * viewScale, dt * 3);
     updateCabinSmoke(dt);
     updateParticles(dt);
     return;
@@ -561,7 +578,7 @@ function updateSimulation(dt) {
     p.rot = terrain.getAngle(p.x);
     G.camX = lerp(G.camX, p.x + viewW * 0.16, dt * 4.5);
     G.camY = lerp(G.camY, p.y - viewH * 0.05, dt * 4.5);
-    G.camZoom = lerp(G.camZoom, 0.96, dt * 4);
+    G.camZoom = lerp(G.camZoom, 0.96 * viewScale, dt * 4);
     updateCabinSmoke(dt);
     updateParticles(dt);
     if (G.introTimer <= 0) {
@@ -938,8 +955,10 @@ function updateSimulation(dt) {
 
   const newDist = Math.max(0, (p.x - G.startX) / PX_PER_M);
   if (newDist > G.distance) {
+    const prevM = Math.floor(G.distance);
     G.distance = newDist;
-    bumpStat('distance', Math.floor(G.distance), true);
+    const curM = Math.floor(G.distance);
+    if (curM > prevM) bumpStat('distance', curM, true);
   }
   populateAhead(p.x + 2800);
   terrain.pruneBefore(Math.min(G.avalancheX, p.x - 1400) - 950);
@@ -947,7 +966,7 @@ function updateSimulation(dt) {
   const gUnder = terrain.getHeight(p.x);
   const alt = Math.max(0, gUnder - p.y);
   const speed01 = clamp((p.vx - 440) / 560, 0, 1);
-  const targetZoom = clamp(1.0 - speed01 * 0.14 - Math.min(0.24, alt / 920) - (p.flameLevel === 3 ? 0.04 : 0), 0.62, 1.02);
+  const targetZoom = clamp(1.0 - speed01 * 0.14 - Math.min(0.24, alt / 920) - (p.flameLevel === 3 ? 0.04 : 0), 0.62, 1.02) * viewScale;
   G.camZoom = lerp(G.camZoom, targetZoom, dt * 3.4);
 
   const leadX = (viewW * 0.18) / G.camZoom + speed01 * 80;
@@ -1689,7 +1708,7 @@ function drawFloatTexts() {
   const screenRight = G.camX + (viewW * 0.5) / G.camZoom;
   const screenTop = G.camY - (viewH * 0.52) / G.camZoom;
   const pad = 26 / G.camZoom;
-  const minY = screenTop + 192 / G.camZoom;
+  const minY = screenTop + (viewH <= 500 ? 104 : 192) / G.camZoom;
   for (const ft of G.floatTexts) {
     const t = ft.life / ft.maxLife;
     const popMax = ft.prominent ? 1.38 : 1.24;
@@ -1751,13 +1770,16 @@ function bumpStat(statKey, val = 1, isAbs = false) {
   else G.stats[statKey] += val;
 
   let changed = false;
+  let completedNow = false;
   for (const m of save.activeMissions) {
     if (m.done || m.stat !== statKey) continue;
-    const np = Math.min(m.target, G.stats[statKey]);
+    const curVal = Math.max(0, G.stats[statKey] - (m.base || 0));
+    const np = Math.min(m.target, curVal);
     if (np !== m.progress) { m.progress = np; changed = true; }
     if (m.progress >= m.target) {
       m.done = true;
       changed = true;
+      completedNow = true;
       const oldRank = getRankInfo(save.stars).current.level;
       G.bonusScore += m.reward * getRankInfo(save.stars).current.mult;
       save.coins += 40;
@@ -1773,13 +1795,17 @@ function bumpStat(statKey, val = 1, isAbs = false) {
       persistSave(save);
     }
   }
-  if (save.activeMissions.every(m => m.done)) {
+  if (completedNow && !G.missionRefreshTimer && save.activeMissions.every(m => m.done)) {
     const used = save.activeMissions.map(m => m.id);
-    setTimeout(() => {
-      save.activeMissions = pickFreshMissions(used, 3);
+    G.missionRefreshTimer = setTimeout(() => {
+      G.missionRefreshTimer = null;
+      if (G.mode !== 'playing' && G.mode !== 'paused') return;
+      const fresh = pickFreshMissions(used, 3);
+      fresh.forEach(m => { m.base = G.stats ? (G.stats[m.stat] || 0) : 0; });
+      save.activeMissions = fresh;
       persistSave(save);
       renderMissionHUD();
-    }, 1500);
+    }, 1800);
   }
   if (changed) renderMissionHUD();
 }
@@ -1983,10 +2009,47 @@ function openModal(el) {
   if (el) el.classList.add('visible');
 }
 
+function isMobileTouch() {
+  return window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+}
+
+function tryLandscapeFullscreen(toggle = false) {
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (toggle && fsEl) {
+    (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    return;
+  }
+  const root = document.documentElement;
+  const reqFs = root.requestFullscreen || root.webkitRequestFullscreen;
+  const lockLand = () => {
+    try { screen.orientation?.lock?.('landscape').catch(() => {}); } catch {}
+  };
+  const onFail = () => {
+    lockLand();
+    if (toggle && forceLandscape && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+      landscapeFlipCcw = !landscapeFlipCcw;
+      stageEl.classList.toggle('flip-ccw', landscapeFlipCcw);
+      showToast('已切换横屏方向');
+    }
+  };
+  if (reqFs && !fsEl) {
+    try {
+      const p = reqFs.call(root);
+      if (p && typeof p.then === 'function') p.then(lockLand).catch(onFail);
+      else lockLand();
+    } catch {
+      onFail();
+    }
+  } else {
+    onFail();
+  }
+}
+
 function startRun() {
   if (!G.assetsReady) return;
   audio.unlock();
   audio.setPaused(false);
+  if (isMobileTouch()) tryLandscapeFullscreen(false);
   openModal(null);
   startOverlay.classList.remove('visible');
   pauseOverlay.classList.remove('visible');
@@ -2000,6 +2063,7 @@ function startRun() {
 }
 
 function returnToTitle() {
+  if (G.missionRefreshTimer) { clearTimeout(G.missionRefreshTimer); G.missionRefreshTimer = null; }
   G.mode = 'title';
   audio.updateContinuous({});
   hudEl.classList.remove('visible');
@@ -2026,6 +2090,7 @@ function togglePause(force) {
 
 function triggerGameOver() {
   if (G.mode === 'gameover') return;
+  if (G.missionRefreshTimer) { clearTimeout(G.missionRefreshTimer); G.missionRefreshTimer = null; }
   G.mode = 'gameover';
   G.overLockedUntil = performance.now() + 500;
   G.holding = false;
@@ -2101,8 +2166,11 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 window.addEventListener('pointerup', pressUp);
 window.addEventListener('pointercancel', pressUp);
+window.addEventListener('contextmenu', (e) => e.preventDefault());
 
 btnStart.addEventListener('click', startRun);
+document.getElementById('btnFsTitle').addEventListener('click', (e) => { e.stopPropagation(); tryLandscapeFullscreen(true); });
+document.getElementById('btnFsHud').addEventListener('click', (e) => { e.stopPropagation(); tryLandscapeFullscreen(true); });
 document.getElementById('btnOpenShop').addEventListener('click', () => { renderShop(); openModal(shopModal); });
 document.getElementById('btnOpenMap').addEventListener('click', () => { renderMaps(); openModal(mapModal); });
 document.getElementById('btnOpenRank').addEventListener('click', () => { renderRanks(); openModal(rankModal); });
@@ -2116,22 +2184,42 @@ document.getElementById('btnRestart').addEventListener('click', startRun);
 document.getElementById('btnOverShop').addEventListener('click', () => { returnToTitle(); renderShop(); openModal(shopModal); });
 document.getElementById('btnOverHome').addEventListener('click', returnToTitle);
 
-// Resize & Portrait prompt
-let portraitDismissed = false;
-const portraitNotice = document.getElementById('portraitNotice');
+// Responsive Resize + Automatic Mobile Landscape Stage Rotation
 function handleResize() {
-  viewW = window.innerWidth;
-  viewH = window.innerHeight;
+  const vv = window.visualViewport;
+  const rawW = Math.round(vv ? vv.width : window.innerWidth);
+  const rawH = Math.round(vv ? vv.height : window.innerHeight);
+
+  // Auto-rotate 90° into true widescreen landscape when mobile/narrow browser is stuck in portrait
+  forceLandscape = rawH > rawW && (rawW <= 600 || (isMobileTouch() && rawW <= 900));
+  viewW = forceLandscape ? rawH : rawW;
+  viewH = forceLandscape ? rawW : rawH;
+  viewScale = clamp(Math.min(viewW / 1180, viewH / 640), 0.52, 1.0);
+
+  stageEl.style.width = `${viewW}px`;
+  stageEl.style.height = `${viewH}px`;
+  stageEl.classList.toggle('force-landscape', forceLandscape);
+  stageEl.classList.toggle('flip-ccw', forceLandscape && landscapeFlipCcw);
+  stageEl.classList.toggle('compact-h', viewH <= 500);
+  const fsIcon = (forceLandscape && !(document.fullscreenEnabled || document.webkitFullscreenEnabled)) ? '🔄' : '⛶';
+  document.getElementById('btnFsTitle').textContent = fsIcon;
+  document.getElementById('btnFsHud').textContent = fsIcon;
+
   dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = Math.round(viewW * dpr);
   canvas.height = Math.round(viewH * dpr);
-  portraitNotice.classList.toggle('show', !portraitDismissed && viewH > viewW && viewW < 768);
 }
 window.addEventListener('resize', handleResize);
-document.getElementById('portraitDismiss').addEventListener('click', () => {
-  portraitDismissed = true;
-  portraitNotice.classList.remove('show');
+window.addEventListener('orientationchange', () => {
+  handleResize();
+  setTimeout(handleResize, 120);
+  setTimeout(handleResize, 360);
 });
+document.addEventListener('fullscreenchange', () => {
+  handleResize();
+  setTimeout(handleResize, 120);
+});
+window.visualViewport?.addEventListener('resize', handleResize);
 handleResize();
 
 // ---- PRELOAD ALL 32 SPRITES & START LOOP ----
